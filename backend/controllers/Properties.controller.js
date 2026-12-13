@@ -1,3 +1,5 @@
+const { requireObject, requirePageLimit } = require('../utils/validation');
+const { publicErrorMessage } = require('../utils/httpErrors');
 const { getAuth } = require('@clerk/express')
 
 const {
@@ -22,12 +24,12 @@ const {
 
 const getProperties = async (req, res) => {
     try {
-        const { page, limit } = req.query;
-        const { properties, count } = await getAllProperties(Number(page) || 1, Number(limit) || 20);
+        const { page, limit } = requirePageLimit(req.query.page, req.query.limit);
+        const { properties, count } = await getAllProperties(page, limit);
 
         return res.status(200).json({ success: true, properties, count });
     } catch (error) {
-        return res.status(error.status || 500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
@@ -44,20 +46,20 @@ const getPropertyDetails = async (req, res) => {
 
         return res.status(200).json({ success: true, property });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
 
 const getUserProperties = async (req, res) => {
     const { userId } = getAuth(req);
-    const { page, limit } = req.query;
+    const { page, limit } = requirePageLimit(req.query.page, req.query.limit);
     try {
-        const { properties, count } = await getUserProperty(userId, Number(page) || 1, Number(limit) || 20);
+        const { properties, count } = await getUserProperty(userId, page, limit);
 
         return res.status(200).json({ success: true, properties, count });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
@@ -65,7 +67,7 @@ const getUserProperties = async (req, res) => {
 const createProperty = async (req, res) => {
     try {
         const { userId: clerkId } = getAuth(req);
-        const { title, description, city, country, price_per_night, min_stay_duration, max_stay_duration, property_images, amenities, availability } = req.body;
+        const { title, description, city, country, price_per_night, min_stay_duration, max_stay_duration, property_images, amenities, availability } = requireObject(req.body);
         const availableFrom = new Date(availability?.available_from);
         const availableTo = new Date(availability?.available_to);
 
@@ -89,27 +91,28 @@ const createProperty = async (req, res) => {
 
         return res.status(201).json({ success: true, property });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
 const getUnverifiedProperties = async (req, res) => {
     try {
-        const { page, limit } = req.query;
-        const { properties, count } = await getunverifiedProperty(Number(page) || 1, Number(limit) || 20);
+        const { page, limit } = requirePageLimit(req.query.page, req.query.limit);
+        const { properties, count } = await getunverifiedProperty(page, limit);
 
         return res.status(200).json({ success: true, properties, count });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
 const getAdminProperties = async (req, res) => {
     try {
-        const { page = 1, limit = 20, status, city, search, sort } = req.query
+        const { page, limit } = requirePageLimit(req.query.page, req.query.limit);
+        const { status, city, search, sort } = req.query
         const result = await getAdminPropertiesFromDB({
-            page: Number(page) || 1,
-            limit: Number(limit) || 20,
+            page,
+            limit,
             status,
             city,
             search,
@@ -117,7 +120,7 @@ const getAdminProperties = async (req, res) => {
         })
         return res.status(200).json({ success: true, ...result })
     } catch (error) {
-        return res.status(error.status || 500).json({ success: false, message: error.message })
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) })
     }
 }
 
@@ -127,7 +130,7 @@ const getAdminPropertyDetail = async (req, res) => {
         if (!property) return res.status(404).json({ success: false, message: 'Property not found.' })
         return res.status(200).json({ success: true, property })
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message || 'Failed to load property review.' })
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, 'Failed to load property review.', req) })
     }
 }
 
@@ -144,22 +147,22 @@ const deleteProperty = async (req, res) => {
         return res.status(404).json({ success: false, message: "Property not found or you are not the owner." });
     } catch (error) {
         console.log(error);
-        return res.status(error.status || 500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
 const getDeletedProperties = async (req, res) => {
     try {
-        const { page, limit } = req.query;
+        const { page, limit } = requirePageLimit(req.query.page, req.query.limit);
         // BUG FIX: was re-declaring `count` with properties.length, shadowing the real DB count
-        const { properties, count } = await deletedProperties(Number(page) || 1, Number(limit) || 20);
+        const { properties, count } = await deletedProperties(page, limit);
 
         if (properties && count > 0) {
             return res.status(200).json({ success: true, deletedProperties: properties, count });
         }
         return res.status(400).json({ success: false, message: "No deleted properties found." });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
@@ -167,7 +170,7 @@ const updateProperty = async (req, res) => {
     try {
         const { userId } = getAuth(req);
         const { propertyId } = req.params;
-        const { title, description, city, country, price_per_night, min_stay_duration, max_stay_duration, property_images, amenities, availability } = req.body;
+        const { title, description, city, country, price_per_night, min_stay_duration, max_stay_duration, property_images, amenities, availability } = requireObject(req.body);
         const availableFrom = new Date(availability?.available_from);
         const availableTo = new Date(availability?.available_to);
 
@@ -195,7 +198,7 @@ const updateProperty = async (req, res) => {
 
         return res.status(200).json({ success: true, updatedProperty });
     } catch (error) {
-        return res.status(error.status || 500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
@@ -217,7 +220,7 @@ const approveProperty = async (req, res) => {
 
         return res.status(200).json({ success: true, approvedProperty });
     } catch (error) {
-        return res.status(error.status || 500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
@@ -225,16 +228,16 @@ const approveProperty = async (req, res) => {
 const getPropertiesByCity = async (req, res) => {
     try {
         const { city } = req.params;
-        const { page, limit } = req.query;
+        const { page, limit } = requirePageLimit(req.query.page, req.query.limit);
 
-        const { properties, count } = await propertyByCity(city, Number(page) || 1, Number(limit) || 20);
+        const { properties, count } = await propertyByCity(city, page, limit);
 
         if (!properties) {
             return res.status(400).json({ success: false, message: 'Failed to fetch properties.' });
         }
         return res.status(200).json({ success: true, properties, count });
     } catch (error) {
-        return res.status(error.status || 500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
@@ -253,7 +256,7 @@ const updateAvailability = async (req, res) => {
 
         return res.status(200).json({ success: true, updatedProperty });
     } catch (error) {
-        return res.status(error.status || 500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 
@@ -263,7 +266,7 @@ const getCalendar = async (req, res) => {
         const property = await fetchPropertyCalendar(req.params.propertyId, userId, req.query.from, req.query.to)
         return res.status(200).json({ success: true, property })
     } catch (error) {
-        return res.status(error.status || 500).json({ success: false, message: error.message || 'Could not load property calendar.' })
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, 'Could not load property calendar.', req) })
     }
 }
 
@@ -273,7 +276,7 @@ const updateCalendar = async (req, res) => {
         const overrides = await savePropertyCalendar(req.params.propertyId, userId, req.body?.overrides)
         return res.status(200).json({ success: true, overrides })
     } catch (error) {
-        return res.status(error.status || 500).json({ success: false, message: error.message || 'Could not save calendar changes.' })
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, 'Could not save calendar changes.', req) })
     }
 }
 
@@ -288,7 +291,7 @@ const featuredProperties = async (req, res) => {
         }
         return res.status(200).json({ success: true, featuredProperties: featuredPropertiesList });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, undefined, req) });
     }
 }
 

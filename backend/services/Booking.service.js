@@ -1,17 +1,51 @@
 const prisma = require("../config/db");
+const { HttpError } = require('../utils/httpErrors');
 
-const { refund: chapaRefund, verifyPayment, failSuccessPayment, initializePayment } = require('./Chapa.service')
+const { refund: chapaRefund, verifyAndUpdatePayment, initializePayment } = require('./Chapa.service')
 const SERVICE_FEE = 500;
 const CLEANING_FEE = 800;
 
+const expireStalePendingBookings = async (olderThanMinutes = 30) => {
+    const cutoff = new Date(Date.now() - olderThanMinutes * 60 * 1000);
+    return prisma.$transaction(async (tx) => {
+        const stale = await tx.booking.findMany({
+            where: { booking_status: 'PENDING', created_at: { lt: cutoff }, payment: { is: { payment_status: 'PENDING' } } },
+            select: { booking_id: true, payment: { select: { payment_id: true, payment_status: true } } },
+        });
+        if (!stale.length) return 0;
+        await tx.payment.updateMany({
+            where: { payment_id: { in: stale.map((item) => item.payment.payment_id) }, payment_status: 'PENDING' },
+            data: { payment_status: 'FAILED' },
+        });
+        const updated = await tx.booking.updateMany({
+            where: { booking_id: { in: stale.map((item) => item.booking_id) }, booking_status: 'PENDING' },
+            data: { booking_status: 'CANCELLED' },
+        });
+        return updated.count;
+    });
+};
+
+function parseDateOnly(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return new Date(NaN);
+    const [year, month, day] = value.split('-').map(Number);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+        ? date
+        : new Date(NaN);
+}
+
 const createBooking = async (booking, clerkId, propertyId) => {
     try {
-        const checkIn = new Date(booking.checkInDate);
-        const checkOut = new Date(booking.checkOutDate);
+        const checkIn = parseDateOnly(booking.checkInDate);
+        const checkOut = parseDateOnly(booking.checkOutDate);
         if (!Number.isFinite(checkIn.getTime()) || !Number.isFinite(checkOut.getTime())) {
-            throw new Error('Choose valid check-in and check-out dates.');
+            throw new HttpError(400, 'Choose valid check-in and check-out dates.');
         }
         return await prisma.$transaction(async (tx) => {
+            // Serialize booking creation for this property so concurrent
+            // requests cannot both pass the overlap check before inserting.
+            const lockedProperty = await tx.$queryRaw`SELECT property_id FROM "Property" WHERE property_id = ${propertyId} FOR UPDATE`;
+            if (!lockedProperty.length) throw new HttpError(404, 'Property not found or not approved.');
             const property = await tx.property.findFirst({
                 where: {
                     property_id: propertyId,
@@ -32,7 +66,7 @@ const createBooking = async (booking, clerkId, propertyId) => {
                 }
             });
 
-            if (!property) throw new Error('Property not found or not approved.');
+            if (!property) throw new HttpError(404, 'Property not found or not approved.');
 
             //Calculate Stay Duration in Days...
             const durationInDays = (checkOut - checkIn) / (1000 * 60 * 60 * 24);
@@ -42,17 +76,17 @@ const createBooking = async (booking, clerkId, propertyId) => {
             const requiredMinimum = dateOverrides.get(dateKey(checkIn))?.min_stay_duration || property.min_stay_duration;
             if (!Number.isInteger(durationInDays) || durationInDays <= 0 ||
                 durationInDays < requiredMinimum || durationInDays > property.max_stay_duration) {
-                throw new Error(`Stay duration must be between ${requiredMinimum} and ${property.max_stay_duration} days.`);
+                throw new HttpError(400, `Stay duration must be between ${requiredMinimum} and ${property.max_stay_duration} days.`);
             }
 
             //Check General Availability Range...
             if (!property.availabilities) {
-                throw new Error('Property availability has not been configured.');
+                throw new HttpError(409, 'Property availability has not been configured.');
             }
             const { available_from, available_to } = property.availabilities;
             const todayKey = new Date().toISOString().slice(0, 10);
             if (dateKey(checkIn) < todayKey || dateKey(checkIn) < dateKey(available_from) || dateKey(checkOut) > dateKey(available_to)) {
-                throw new Error('Property is not available for these dates.');
+                throw new HttpError(409, 'Property is not available for these dates.');
             }
 
             //Check for Overlapping Bookings...
@@ -63,14 +97,14 @@ const createBooking = async (booking, clerkId, propertyId) => {
             });
 
             if (isOverlapping) {
-                throw new Error('Property is already booked for these dates.');
+                throw new HttpError(409, 'Property is already booked for these dates.');
             }
 
             let stayPrice = 0;
             for (let night = new Date(checkIn); night < checkOut; night.setUTCDate(night.getUTCDate() + 1)) {
                 const override = dateOverrides.get(dateKey(night));
                 if (override?.is_available === false) {
-                    throw new Error('Property is blocked for one or more selected dates.');
+                    throw new HttpError(409, 'Property is blocked for one or more selected dates.');
                 }
                 stayPrice += override?.price_per_night ?? property.price_per_night;
             }
@@ -106,14 +140,15 @@ const createBooking = async (booking, clerkId, propertyId) => {
         });
     } catch (error) {
         console.error("Booking Error:", error.message);
-        throw new Error(error.message || 'Unable to process booking.');
+        if (error.status) throw error;
+        throw new Error('Unable to process booking.');
     }
 };
 
 const cancelBook = async (bookingId, clerkId, reason) => {
     try {
         //fetch booking...
-        const booking = await prisma.$transaction(async (tx) => {
+        const cancellation = await prisma.$transaction(async (tx) => {
 
             const booking = await tx.booking.findUnique({
                 where: { booking_id: bookingId },
@@ -129,6 +164,10 @@ const cancelBook = async (bookingId, clerkId, reason) => {
             if (!['PENDING', 'CONFIRMED'].includes(booking.booking_status)) {
                 throw new Error("Booking not cancellable");
             }
+            if (booking.payment?.refund) throw new Error('A refund is already recorded for this payment.');
+
+            const refundable = (new Date() - new Date(booking.created_at)) / (1000 * 60 * 60) <= 24 &&
+                booking.payment?.payment_status === 'COMPLETED';
 
             // prevent race conditions (TOCTOU)
             await tx.booking.update({
@@ -140,32 +179,33 @@ const cancelBook = async (bookingId, clerkId, reason) => {
                 }
             });
 
-            return booking;
+            const refundIntent = refundable ? await tx.refund.create({
+                data: {
+                    payment_id: booking.payment.payment_id,
+                    reason,
+                    refund_status: 'PENDING',
+                    amount: booking.total_price,
+                },
+            }) : null;
+
+            return { booking, refundIntent };
         });
+        const { booking, refundIntent } = cancellation;
 
         if (!booking) {
             throw new Error('Unable to find Booking.')
         }
 
-        if (booking.payment?.refund) {
-            throw new Error("Already refunded");
-        }
-
         // check Elligable...
-        const hoursSinceBooking = (new Date() - new Date(booking.created_at)) / (1000 * 60 * 60);
-        const isElligible = hoursSinceBooking <= 24;
-
-        // refund in chapa if illigable...
+        // Record the intent before the external side effect. A timeout or DB
+        // failure after Chapa accepts it then remains visible for reconciliation.
         let refundDetail;
-        if (isElligible && booking.payment?.payment_status === 'COMPLETED') {
+        if (refundIntent) {
             try {
                 refundDetail = await chapaRefund(booking.payment.transaction_reference);
                 if (!refundDetail?.success) throw new Error('Unable to refund transaction.');
             } catch (refundError) {
-                await prisma.booking.updateMany({
-                    where: { booking_id: booking.booking_id, booking_status: 'REFUNDING' },
-                    data: { booking_status: booking.booking_status }
-                });
+                console.error('Booking refund requires reconciliation:', refundError.message);
                 throw refundError;
             }
         }
@@ -194,26 +234,15 @@ const cancelBook = async (bookingId, clerkId, reason) => {
                 }
 
                 // create refund if elligable...
-                if (refundDetail?.success && booking.payment) {
-                    await tx.payment.update({
-                        where: {
-                            payment_id: booking.payment.payment_id
+                if (refundDetail?.success && booking.payment && refundIntent) {
+                    await tx.refund.update({
+                        where: { refund_id: refundIntent.refund_id },
+                        data: {
+                            // Chapa's initialize response is not proof that the
+                            // refund reached its final provider state.
+                            refund_status: 'PENDING',
+                            transaction_reference: refundDetail.tx_ref || null,
                         },
-                        data: {
-                            payment_status: "REFUNDED"
-                        }
-                    })
-                }
-
-                if (refundDetail?.success && booking.payment) {
-                    await tx.refund.create({
-                        data: {
-                            payment_id: booking.payment.payment_id,
-                            reason: reason,
-                            refund_status: "COMPLETED",
-                            amount: booking.total_price,
-                            transaction_reference: refundDetail.tx_ref
-                        }
                     });
                 }
 
@@ -223,7 +252,7 @@ const cancelBook = async (bookingId, clerkId, reason) => {
                         booking_id: booking.booking_id
                     },
                     data: {
-                        booking_status: 'CANCELLED'
+                        booking_status: refundIntent ? 'REFUNDING' : 'CANCELLED'
                     },
                     include: {
                         payment: {
@@ -238,9 +267,9 @@ const cancelBook = async (bookingId, clerkId, reason) => {
                 return cancelBooking;
             });
         } catch (error) {
-            // The booking was marked REFUNDING before provider calls. Restore it
-            // for a pending payment if its local cancellation cannot complete.
-            if (booking.payment?.payment_status === 'PENDING') {
+            // Without a provider refund intent, no external side effect has
+            // happened, so restore the original status after a local failure.
+            if (!refundIntent) {
                 await prisma.booking.updateMany({
                     where: { booking_id: booking.booking_id, booking_status: 'REFUNDING' },
                     data: { booking_status: booking.booking_status }
@@ -420,11 +449,8 @@ const retryGuestBookingPayment = async (bookingId, guestId, paymentDetails = {})
 
     if (booking.payment.transaction_reference) {
         try {
-            const verification = await verifyPayment(booking.payment.transaction_reference);
-            if (String(verification?.data?.status || '').toLowerCase() === 'success') {
-                await failSuccessPayment(booking.payment.transaction_reference, booking.payment.payment_method, true);
-                return { state: 'success', booking: await bookingDetail(bookingId, guestId) };
-            }
+            const verified = await verifyAndUpdatePayment(booking.payment.transaction_reference, booking.payment.payment_method);
+            if (verified.state !== 'pending') return { state: verified.state, booking: await bookingDetail(bookingId, guestId) };
         } catch (error) {
             console.warn('Could not verify the existing payment before retry:', error.message);
         }
@@ -433,7 +459,16 @@ const retryGuestBookingPayment = async (bookingId, guestId, paymentDetails = {})
     const initialized = await initializePayment(details, `${frontendUrl}/bookings/${bookingId}/confirmation`);
     if (!initialized.success) throw new Error(initialized.message || 'Unable to restart payment.');
 
-    const updatedBooking = await attachTransactionRef(bookingId, booking.payment.payment_id, initialized.tx_ref);
+    let updatedBooking;
+    try {
+        updatedBooking = await attachTransactionRef(bookingId, booking.payment.payment_id, initialized.tx_ref);
+    } catch (error) {
+        // The checkout may exist at Chapa even if saving its reference failed.
+        // Keep this booking pending so the expiry worker releases its dates;
+        // do not claim payment failed based on a local persistence error.
+        console.error('Payment reference persistence failed; booking will expire:', error.message);
+        throw new Error('Payment could not be prepared. Please retry shortly.');
+    }
     return { booking: updatedBooking, checkout_url: initialized.checkout_url?.checkout_url || initialized.checkout_url };
 };
 const guestBookings = async (guestId) => {
@@ -513,16 +548,9 @@ const confirmGuestBookingPayment = async (bookingId, guestId, returnStatus) => {
 
     if (state === 'pending' && payment?.transaction_reference) {
         try {
-            const verification = await verifyPayment(payment.transaction_reference);
-            providerStatus = String(verification?.data?.status || verification?.status || '').toLowerCase();
-
-            if (providerStatus === 'success') {
-                await failSuccessPayment(payment.transaction_reference, payment.payment_method, true);
-                state = 'success';
-            } else if (['failed', 'cancelled', 'canceled', 'expired'].includes(providerStatus)) {
-                await failSuccessPayment(payment.transaction_reference, payment.payment_method, false);
-                state = providerStatus === 'cancelled' || providerStatus === 'canceled' || paymentWasCancelled ? 'cancelled' : 'failed';
-            }
+            const verified = await verifyAndUpdatePayment(payment.transaction_reference, payment.payment_method);
+            providerStatus = verified.providerStatus || verified.state;
+            if (verified.state !== 'pending') state = verified.state === 'failed' && paymentWasCancelled ? 'cancelled' : verified.state;
         } catch (error) {
             console.warn('Chapa confirmation check pending:', error.message);
         }
@@ -542,4 +570,4 @@ function getBookingPaymentState(bookingStatus, paymentStatus, previousState) {
 }
 
 
-module.exports = { createBooking, cancelBook, propertyBookings, paymentSuccessfulFail, attachTransactionRef, confirmedBookings, guestBookings, bookingDetail, confirmGuestBookingPayment, retryGuestBookingPayment };
+module.exports = { createBooking, cancelBook, propertyBookings, paymentSuccessfulFail, attachTransactionRef, confirmedBookings, guestBookings, bookingDetail, confirmGuestBookingPayment, retryGuestBookingPayment, expireStalePendingBookings };

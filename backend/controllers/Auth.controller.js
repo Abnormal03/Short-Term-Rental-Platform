@@ -32,7 +32,7 @@ const syncUser = async (req, res) => {
         });
     } catch (err) {
         console.error('Error verifying webhook:', err);
-        return res.status(400).json({ success: false, message: err.message });
+        return res.status(400).json({ success: false, message: 'Webhook signature verification failed.' });
     }
 
     const { id } = evt.data;

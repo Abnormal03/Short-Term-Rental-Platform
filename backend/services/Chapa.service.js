@@ -63,25 +63,33 @@ const initializePayment = async (paymentDetail, returnUrl) => {
 
 const failSuccessPayment = async (transactionRef, payment_method, success) => {
     try {
-        const payment = await prisma.payment.update({
-            where: {
-                transaction_reference: transactionRef
-            },
-            data: {
-                payment_status: success ? "COMPLETED" : "FAILED",
-                payment_method: payment_method,
-                booking: {
-                    update: {
-                        booking_status: success ? "CONFIRMED" : "CANCELLED",
-                    }
-                }
-            },
-            include: {
-                booking: true
-            }
-        });
+        return await prisma.$transaction(async (tx) => {
+            const current = await tx.payment.findUnique({
+                where: { transaction_reference: transactionRef },
+                include: { booking: true },
+            });
+            if (!current) throw new Error('Transaction reference not found in database.');
 
-        return payment;
+            const targetPayment = success ? 'COMPLETED' : 'FAILED';
+            const targetBooking = success ? 'CONFIRMED' : 'CANCELLED';
+            if (current.payment_status === targetPayment && current.booking.booking_status === targetBooking) return current;
+            if (current.payment_status !== 'PENDING' || current.booking.booking_status !== 'PENDING') {
+                throw new Error('Payment state changed before verification could be applied.');
+            }
+
+            await tx.payment.update({
+                where: { payment_id: current.payment_id },
+                data: { payment_status: targetPayment, payment_method },
+            });
+            await tx.booking.update({
+                where: { booking_id: current.booking_id, booking_status: 'PENDING' },
+                data: { booking_status: targetBooking },
+            });
+            return tx.payment.findUnique({
+                where: { payment_id: current.payment_id },
+                include: { booking: true },
+            });
+        });
     } catch (error) {
         if (error.code === 'P2025') {
             console.error(`No payment found for reference: ${transactionRef}`);
@@ -101,7 +109,7 @@ const verifyAndUpdatePayment = async (tx_ref, payment_method) => {
     const verification = await verifyPayment(tx_ref);
     const details = verification?.data;
     const verifiedRef = details?.tx_ref;
-    if (!details || (verifiedRef && verifiedRef !== tx_ref)) {
+    if (!details || verifiedRef !== tx_ref) {
         throw new Error('Chapa verification did not match this transaction.');
     }
 
@@ -111,19 +119,19 @@ const verifyAndUpdatePayment = async (tx_ref, payment_method) => {
         const amount = Number(details.amount);
         const expectedAmount = Number(payment.amount);
         const currency = String(details.currency || '').toUpperCase();
-        if (!Number.isFinite(amount) || amount !== expectedAmount || currency !== 'ETB') {
+        if (!Number.isFinite(amount) || Math.abs(amount - expectedAmount) > 0.01 || currency !== 'ETB') {
             throw new Error('Verified payment amount or currency does not match the booking.');
         }
         await failSuccessPayment(tx_ref, method, true);
-        return { success: true, state: 'success' };
+        return { success: true, state: 'success', providerStatus: status };
     }
 
     if (['failed', 'cancelled', 'canceled', 'expired', 'failed/cancelled'].includes(status)) {
         await failSuccessPayment(tx_ref, method, false);
-        return { success: true, state: 'failed' };
+        return { success: true, state: 'failed', providerStatus: status };
     }
 
-    return { success: false, state: 'pending' };
+    return { success: false, state: 'pending', providerStatus: status };
 };
 const refund = async (tx_ref) => {
     try {

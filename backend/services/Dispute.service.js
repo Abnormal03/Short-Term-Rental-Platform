@@ -72,8 +72,7 @@ const raiseDisputeService = async (bookingId, clerkId, reason) => {
 
 const resolveDisputeService = async (disputeId, resolution, action) => {
     try {
-        return await prisma.$transaction(async (tx) => {
-
+        const prepared = await prisma.$transaction(async (tx) => {
             const dispute = await tx.dispute.findUnique({
                 where: {
                     id: disputeId
@@ -88,63 +87,77 @@ const resolveDisputeService = async (disputeId, resolution, action) => {
                 throw new Error('Only open disputes can be resolved');
             }
 
-            let updateData = {
-                status: resolution === 'APPROVE' ? 'RESOLVED' : 'REJECTED',
-                resolution: action
-            }
-
-            const updatedDispute = await tx.dispute.update({
-                where: {
-                    id: disputeId
-                },
-                data: updateData,
-                include: {
-                    booking: {
-                        include: { payment: true }
-                    }
-                }
-            })
-
-            const newBookingStatus = action === 'REFUND' ? 'REFUNDED' : 'CONFIRMED';
-
-            //refund if refund the update booking status to refunded and update payment status to refunded as well...
+            const disputeWithBooking = await tx.dispute.findUnique({
+                where: { id: disputeId },
+                include: { booking: { include: { payment: true } } },
+            });
+            const payment = disputeWithBooking.booking.payment;
             if (action === "REFUND") {
-                const payment = updatedDispute.booking.payment;
                 if (!payment || payment.payment_status !== 'COMPLETED' || !payment.transaction_reference) {
                     throw new Error('This booking does not have a completed payment to refund.');
                 }
-                const refunded = await refund(payment.transaction_reference);
-
-                if (!refunded || !refunded.success) {
-                    throw new Error('Unable to process refund!');
+                const existingRefund = await tx.refund.findUnique({ where: { payment_id: payment.payment_id } });
+                if (existingRefund) {
+                    throw new Error(`A refund is already ${existingRefund.refund_status.toLowerCase()} for this payment.`);
                 }
-
-                await tx.payment.update({
-                    where: { payment_id: payment.payment_id },
-                    data: { payment_status: 'REFUNDED' }
-                });
+                // Persist an intent before contacting Chapa, then make the
+                // network call after the DB transaction has committed.
                 await tx.refund.create({
                     data: {
                         payment_id: payment.payment_id,
                         amount: payment.amount,
                         reason: `Dispute resolution: ${dispute.reason}`,
-                        refund_status: 'COMPLETED',
-                        transaction_reference: refunded.tx_ref || null
-                    }
+                        refund_status: 'PENDING',
+                    },
+                });
+                await tx.booking.update({
+                    where: { booking_id: dispute.booking_id },
+                    data: { booking_status: 'REFUNDING' },
                 });
             }
 
-            const updatedBooking = await tx.booking.update({
-                where: {
-                    booking_id: updatedDispute.booking_id
-                },
+            return { dispute, payment, action, resolution };
+        });
+
+        let refunded = null;
+        if (action === 'REFUND') {
+            try {
+                refunded = await refund(prepared.payment.transaction_reference);
+                if (!refunded?.success) throw new Error('Chapa did not confirm the refund.');
+            } catch (error) {
+                // Leave the durable intent pending for manual reconciliation;
+                // provider timeouts can be ambiguous and must not be retried blindly.
+                console.error('Dispute refund requires reconciliation:', error.message);
+                throw new Error('Refund was initiated or may be processing. Check the payment provider before retrying.');
+            }
+        }
+
+        if (action === 'REFUND') {
+            // A successful refund API response only confirms acceptance, not
+            // final settlement. Keep the dispute and booking in review until
+            // provider status is reconciled by an operator.
+            await prisma.refund.update({
+                where: { payment_id: prepared.payment.payment_id },
                 data: {
-                    booking_status: newBookingStatus
-                }
-            })
+                    refund_status: 'PENDING',
+                    transaction_reference: refunded.tx_ref || null,
+                },
+            });
+            return { dispute: prepared.dispute, action, refundPending: true };
+        }
 
-            return { dispute: updatedDispute, action: action };
+        return await prisma.$transaction(async (tx) => {
+            const updatedDispute = await tx.dispute.update({
+                where: { id: disputeId },
+                data: { status: resolution === 'APPROVE' ? 'RESOLVED' : 'REJECTED', resolution: action },
+                include: { booking: true },
+            });
+            await tx.booking.update({
+                where: { booking_id: updatedDispute.booking_id },
+                data: { booking_status: 'CONFIRMED' },
+            });
 
+            return { dispute: updatedDispute, action };
         })
     } catch (error) {
         console.error('Error resolving dispute:', error.message);

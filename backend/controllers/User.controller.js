@@ -1,9 +1,11 @@
+const { publicErrorMessage } = require('../utils/httpErrors');
+const { requireObject } = require('../utils/validation');
 const { getAuth } = require('@clerk/express');
 const { updateRole, getAllUsersFromDB, verifyHost: getVerifiedHost, getAdminUserDetail: fetchAdminUserDetail, reviewAdminUser: saveAdminUserReview, hostProfile, userProfile, updateUser, updatePref } = require('../services/User.service');
 
 const updateUserRole = async (req, res) => {
     try {
-        const { role, phoneNumber } = req.body;
+        const { role, phoneNumber } = requireObject(req.body);
         const { userId } = getAuth(req);
         const normalizedRole = typeof role === 'string' ? role.toUpperCase() : '';
         const normalizedPhone = typeof phoneNumber === 'string' ? phoneNumber.trim() : '';
@@ -44,7 +46,7 @@ const getAllUsers = async (req, res) => {
         }
         return res.status(200).json({ success: true, users, count, roleCounts, unverifiedHosts, pendingGuests });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message || 'Failed to get all users.' });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, 'Failed to get all users.', req) });
     }
 }
 
@@ -55,7 +57,7 @@ const getAdminUserDetail = async (req, res) => {
         if (!['HOST', 'GUEST'].includes(user.Role)) return res.status(400).json({ success: false, message: 'Only host and guest accounts can be reviewed.' })
         return res.status(200).json({ success: true, user })
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message || 'Failed to load user details.' })
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, 'Failed to load user details.', req) })
     }
 }
 
@@ -69,14 +71,14 @@ const reviewAdminUser = async (req, res) => {
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' })
         return res.status(200).json({ success: true, user })
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message || 'Unable to save this review.' })
+        return res.status(400).json({ success: false, message: publicErrorMessage(error, 'Unable to save this review.', req) })
     }
 }
 
 
 const verifyHost = async (req, res) => {
     try {
-        const { hostId, verified } = req.body;
+        const { hostId, verified } = requireObject(req.body);
         if (typeof hostId !== 'string' || typeof verified !== 'boolean') {
             return res.status(400).json({ success: false, message: 'A host ID and boolean verification status are required.' });
         }
@@ -102,14 +104,14 @@ const getUserProfile = async (req, res) => {
         }
         return res.status(200).json({ success: true, user });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message || 'Failed to get user profile.' });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, 'Failed to get user profile.', req) });
     }
 }
 
 const updateUserProfile = async (req, res) => {
     try {
         const { userId } = getAuth(req);
-        const updates = req.body;
+        const updates = requireObject(req.body);
         const hasAllowedField = updates && [
             'name',
             'phone_number',
@@ -161,7 +163,7 @@ const getHostProfile = async (req, res) => {
         }
         return res.status(200).json({ success: true, user });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message || 'Failed to get host profile.' });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, 'Failed to get host profile.', req) });
     }
 }
 
@@ -169,7 +171,7 @@ const getHostProfile = async (req, res) => {
 const updatePreference = async (req, res) => {
     try {
         const { userId } = getAuth(req);
-        const { language } = req.body;
+        const { language } = requireObject(req.body);
         if (!['en', 'am'].includes(language)) {
             return res.status(400).json({ success: false, message: 'Language must be en or am.' });
         }
@@ -181,7 +183,7 @@ const updatePreference = async (req, res) => {
         }
         return res.status(200).json({ success: true, preference: updatedUser });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message || 'Failed to update language preference.' });
+        return res.status(error.status || 500).json({ success: false, message: publicErrorMessage(error, 'Failed to update language preference.', req) });
     }
 }
 

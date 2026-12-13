@@ -8,6 +8,7 @@
     "dev": "nodemon server.js",
     "prestart": "prisma migrate deploy",
     "migrate:deploy": "prisma migrate deploy",
+    "provision:admin": "node scripts/provision-admin.js",
     "postinstall": "prisma generate"
   },
   "author": "",

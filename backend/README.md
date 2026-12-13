@@ -46,6 +46,8 @@ Create a PostgreSQL database and put its connection URL in `DATABASE_URL`. For a
 
 There is currently no Prisma seed script or committed seed data. Create the first admin account through the application's supported Clerk/user provisioning process; do not assume a default admin is created by migrations.
 
+For local first-admin setup, first create and Clerk-sync the account, then set `ADMIN_CLERK_ID`, `ADMIN_EMAIL`, and `CONFIRM_ADMIN_PROVISIONING=YES` in the backend environment and run `npm run provision:admin` from `backend`. The script only promotes an existing row when both Clerk ID and email match; it creates no default account or credential.
+
 Do not run `prisma migrate reset` against a database containing data. Create a reviewed migration with `npx prisma migrate dev --name <change>` in development and commit the generated migration.
 
 ## Production deployment checklist
@@ -55,6 +57,5 @@ Do not run `prisma migrate reset` against a database containing data. Create a r
 - Set exact `CORS_ORIGINS`, `FRONTEND_URL`, and provider callback URLs.
 - Set Clerk webhook URLs/secrets and test user create/update/delete synchronization.
 - Run Clerk and Chapa end-to-end checks in their dashboards/test environment. These cannot be completed from repository configuration alone.
-- Chapa refund handling currently needs provider-level validation: the application records a successful refund response as completed, while Chapa documents refund processing states (`initiated`, `processing`, `refunded`, `reversed`). Do not enable live refunds until the application records and reconciles final refund status.
-- Error handling needs a production pass: the Express error middleware logs the full error object and returns `err.message`; multiple controller catch blocks also return exception messages, which can expose database/provider details. Replace internal-error responses with a generic message, retain details only in protected server logs, and standardize structured request/error logging before launch.
+- Refunds remain `PENDING` until final provider reconciliation. Follow the provider dashboard and reconcile the stored reference before treating a refund as settled.
 - Monitor service logs, database connectivity, and provider callbacks after release.

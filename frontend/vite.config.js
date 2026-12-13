@@ -8,9 +8,7 @@ export default defineConfig(({ mode }) => {
   return {
   plugins: [react(), tailwindcss()],
   server: {
-    allowedHosts: [
-      "patient-distinct-tuner-univ.trycloudflare.com"
-    ],
+    allowedHosts: env.VITE_DEV_ALLOWED_HOSTS?.split(',').map((host) => host.trim()).filter(Boolean) || [],
     proxy: {
       '/api': {
         target: env.VITE_DEV_API_PROXY_TARGET || 'http://localhost:3000',
